@@ -1,0 +1,10 @@
+[tool.flet]
+app_name = "单词记忆"
+org = "com.myword.memory"
+
+[tool.flet.app]
+module = "main"
+
+[tool.flet.build]
+product_name = "单词记忆"
+icon = "icon.png"  # 这里填写你的图标文件名
