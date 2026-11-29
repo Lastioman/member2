@@ -11,6 +11,7 @@ EBBINGHAUS_MINUTES = [1, 3, 8, 20, 60, 180]
 DAILY_NEW_LIMIT = 20
 RECENT_LEN = 5
 RECENT_WINDOW = 3
+REPEAT_WRONG_TIMES = 3
 
 def safe_write_json(path, obj):
     tmp = path + ".tmp"
@@ -42,7 +43,7 @@ async def main(page: ft.Page):
     
     global WORDS
     if not os.path.exists(bank_path):
-        sample = {"abandon": "放弃", "benefit": "益处；使受益", "cautious": "谨慎的", "diverse": "多样的"}
+        sample = {"abandon": "放弃", "benefit": "益处；使受益", "cautious": "谨慎的"}
         safe_write_json(bank_path, sample)
     WORDS = load_json(bank_path, {})
     
@@ -142,7 +143,6 @@ async def main(page: ft.Page):
 
     def due_count(skill): return len(due_words(skill))
     
-    # 错词定义：只统计近期有过错误记录，且等级还没到 L6（满级）的词
     def wrong_words(skill):
         return [w for w in WORDS if data[w][skill].get("introduced") and data[w][skill].get("wrong", 0) > 0 and data[w][skill]["level"] < 6]
 
@@ -169,7 +169,6 @@ async def main(page: ft.Page):
         dist_m = mastery_distribution("meaning")
         dist_s = mastery_distribution("spelling")
         
-        # 【核心修复】：把 L4(7天)、L5(15天)、L6(30天) 都算作掌握，不再只看最后两级
         mastered_m = dist_m[4] + dist_m[5] + dist_m[6]
         mastered_s = dist_s[4] + dist_s[5] + dist_s[6]
         
@@ -227,6 +226,15 @@ async def main(page: ft.Page):
             skills = ["meaning", "spelling"] if rec_mode == "both" else [rec_mode]
             start_practice(skills, force_early=rec_early)
 
+        # 增加新词额度功能
+        def add_limit(e):
+            t = today_str()
+            cur = stats.setdefault("new_limit", {}).get(t, 0)
+            stats["new_limit"][t] = cur + 10
+            safe_write_json(stats_path, stats)
+            page.overlay.append(ft.SnackBar(ft.Text("今日新词额度已增加 10 个！"), open=True))
+            show_home()
+
         page.add(
             ft.Column(
                 controls=[
@@ -256,7 +264,10 @@ async def main(page: ft.Page):
                         ], horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=10),
                         bgcolor=ft.Colors.ORANGE_50, padding=15, border_radius=10, width=350
                     ),
-                    ft.Container(height=20),
+                    ft.Container(height=10),
+                    # 增加额度的快捷按钮
+                    ft.TextButton("今天没背够？增加 10 个新词额度", icon=ft.Icons.ADD, on_click=add_limit),
+                    ft.Container(height=10),
                     ft.Button("自定义选义练习", width=350, height=45, on_click=lambda e: start_practice(["meaning"])),
                     ft.Container(height=10),
                     ft.Button("自定义拼写练习", width=350, height=45, on_click=lambda e: start_practice(["spelling"])),
@@ -294,7 +305,7 @@ async def main(page: ft.Page):
             for skill in skills:
                 for w in due_words(skill):
                     tasks.append([w, skill, "review"])
-            used = stats.get("new_words", {}).get(today_str(), 0)
+            used = len([w for w in WORDS if data[w]["meaning"].get("introduced_date") == today_str() or data[w]["spelling"].get("introduced_date") == today_str()])
             remain = max(0, today_new_limit() - used)
             if remain > 0 and skills:
                 candidates = [w for w in WORDS if any(not data[w][s].get("introduced") for s in skills)]
@@ -312,7 +323,11 @@ async def main(page: ft.Page):
         tasks = [list(t) for t in initial_tasks]
         random.shuffle(tasks)
         
-        state = {"tasks": tasks, "current_idx": 0, "has_answered": False, "current_word": "", "current_skill": "", "current_kind": ""}
+        state = {
+            "tasks": tasks, "current_idx": 0, "has_answered": False, 
+            "current_word": "", "current_skill": "", "current_kind": "",
+            "repeat_count": 0
+        }
         progress_text = ft.Text("", size=16, color=ft.Colors.GREY)
         
         top_bar = ft.Row([
@@ -323,6 +338,7 @@ async def main(page: ft.Page):
 
         word_text = ft.Text("", size=40, weight=ft.FontWeight.BOLD, color=ft.Colors.BLUE, text_align=ft.TextAlign.CENTER)
         teaching_text = ft.Text("", size=20, color=ft.Colors.GREY, visible=False, text_align=ft.TextAlign.CENTER)
+        
         feedback_text = ft.Text("", size=20, weight=ft.FontWeight.BOLD)
         options_col = ft.Column(spacing=10, horizontal_alignment=ft.CrossAxisAlignment.CENTER)
         
@@ -331,7 +347,9 @@ async def main(page: ft.Page):
             autofocus=True, multiline=False, on_submit=lambda e: submit_spelling(),
             capitalization=ft.TextCapitalization.NONE, autocorrect=False
         )
+        
         submit_btn = ft.Button("提交", width=350, on_click=lambda e: submit_spelling(), visible=False)
+        continue_btn = ft.Button("继续", width=350, visible=False, bgcolor=ft.Colors.BLUE_100, color=ft.Colors.BLUE_900)
 
         async def delayed_next():
             await asyncio.sleep(1.2)
@@ -344,6 +362,8 @@ async def main(page: ft.Page):
                 options_col.controls.clear()
                 feedback_text.value = ""
                 progress_text.value = "Done"
+                submit_btn.visible = False
+                continue_btn.visible = False
                 safe_write_json(os.path.join(storage_dir, "pending_tasks.json"), [])
                 page.update()
                 return
@@ -352,12 +372,15 @@ async def main(page: ft.Page):
             word, skill, kind = task
             state["current_word"], state["current_skill"], state["current_kind"] = word, skill, kind
             state["has_answered"] = False
+            state["repeat_count"] = 0
             
             progress_text.value = f"[{state['current_idx']+1}/{len(state['tasks'])}]"
             feedback_text.value = ""
             spelling_input.value = ""
             spelling_input.disabled = False
             submit_btn.disabled = False
+            submit_btn.visible = False
+            continue_btn.visible = False
             
             if kind == "new" and not data[word][skill].get("introduced"):
                 word_text.value = f"{word}"
@@ -367,7 +390,6 @@ async def main(page: ft.Page):
                 options_col.controls.append(ft.Button("认识", width=350, bgcolor=ft.Colors.GREEN_100, on_click=lambda e: after_teaching(True)))
                 options_col.controls.append(ft.Button("不认识", width=350, bgcolor=ft.Colors.RED_100, on_click=lambda e: after_teaching(False)))
                 spelling_input.visible = False
-                submit_btn.visible = False
                 page.update()
             else:
                 show_question()
@@ -385,13 +407,23 @@ async def main(page: ft.Page):
                 mark_introduced()
                 next_task()
             else:
-                show_question()
+                teaching_text.value = f"{WORDS[state['current_word']]}\n\n（请记住它，马上开始答题）"
+                teaching_text.visible = True
+                word_text.value = state["current_word"]
+                options_col.controls.clear()
+                page.update()
+                
+                async def wait_then_show():
+                    await asyncio.sleep(1.5)
+                    show_question()
+                page.run_task(wait_then_show)
 
         def show_question():
             word, skill = state["current_word"], state["current_skill"]
             options_col.controls.clear()
             spelling_input.visible = False
             submit_btn.visible = False
+            continue_btn.visible = False
             
             if skill == "meaning":
                 word_text.value = f"{word}"
@@ -416,20 +448,27 @@ async def main(page: ft.Page):
             state["has_answered"] = True
             word, skill = state["current_word"], state["current_skill"]
             correct_meaning = WORDS[word]
-            for btn in options_col.controls: btn.disabled = True
+            for btn in options_col.controls: 
+                if isinstance(btn, ft.Button): btn.disabled = True
                 
             if selected == correct_meaning:
                 feedback_text.value, feedback_text.color = "✓ 正确！", ft.Colors.GREEN
                 schedule(word, skill, True)
                 record_study(skill, True)
+                mark_introduced()
+                page.update()
+                page.run_task(delayed_next)
             else:
-                feedback_text.value, feedback_text.color = f"✗ 错误！正确答案是：{correct_meaning}", ft.Colors.RED
+                feedback_text.value, feedback_text.color = "没关系，多看两遍加深印象~", ft.Colors.BLUE_800
                 schedule(word, skill, False)
                 record_study(skill, False)
+                mark_introduced()
                 
-            mark_introduced()
-            page.update()
-            page.run_task(delayed_next)
+                state["repeat_count"] = 1
+                continue_btn.text = "看一遍答案"
+                continue_btn.visible = True
+                continue_btn.on_click = lambda e: handle_wrong_click()
+                page.update()
 
         def submit_spelling(e=None):
             if state["has_answered"]: return
@@ -443,14 +482,35 @@ async def main(page: ft.Page):
                 feedback_text.value, feedback_text.color = "✓ 拼写正确！", ft.Colors.GREEN
                 schedule(word, skill, True)
                 record_study(skill, True)
+                mark_introduced()
+                page.update()
+                page.run_task(delayed_next)
             else:
-                feedback_text.value, feedback_text.color = f"✗ 拼写错误！正确拼写：{state['current_word']}", ft.Colors.RED
+                feedback_text.value, feedback_text.color = "没关系，多看两遍加深印象~", ft.Colors.BLUE_800
                 schedule(word, skill, False)
                 record_study(skill, False)
+                mark_introduced()
                 
-            mark_introduced()
-            page.update()
-            page.run_task(delayed_next)
+                state["repeat_count"] = 1
+                continue_btn.text = "看一遍答案"
+                continue_btn.visible = True
+                continue_btn.on_click = lambda e: handle_wrong_click()
+                page.update()
+
+        def handle_wrong_click():
+            state["repeat_count"] += 1
+            word = state["current_word"]
+            correct = WORDS[word] if state["current_skill"] == "meaning" else word
+            
+            if state["repeat_count"] <= REPEAT_WRONG_TIMES:
+                word_text.value = word
+                teaching_text.value = f"请再看一遍哦：\n\n{correct}"
+                teaching_text.visible = True
+                continue_btn.text = "记住了，继续"
+                page.update()
+            else:
+                continue_btn.visible = False
+                next_task()
 
         def mark_introduced():
             word, skill = state["current_word"], state["current_skill"]
@@ -474,7 +534,7 @@ async def main(page: ft.Page):
                 controls=[
                     top_bar, ft.Divider(), word_text, teaching_text, ft.Container(height=20),
                     options_col, spelling_input, submit_btn, ft.Container(height=20), feedback_text,
-                    ft.Container(height=20)
+                    ft.Container(height=10), continue_btn, ft.Container(height=20)
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER
             )
@@ -482,6 +542,76 @@ async def main(page: ft.Page):
         page.update()
         load_task()
 
+    # ========== 查看词库与批量删除 ==========
+    def show_wordbank():
+        page.controls.clear()
+        top_bar = ft.Row([
+            ft.IconButton(icon=ft.Icons.ARROW_BACK, on_click=lambda e: show_more()),
+            ft.Text("当前词库", size=20, weight=ft.FontWeight.BOLD),
+        ], width=350)
+
+        content = [
+            top_bar, 
+            ft.Divider(),
+            ft.Text(f"共收录 {len(WORDS)} 个单词", size=16, color=ft.Colors.BLUE, weight=ft.FontWeight.BOLD),
+            ft.Container(height=10)
+        ]
+
+        selected_words = set()
+        list_col = ft.Column(spacing=5)
+
+        def update_delete_btn():
+            delete_btn.disabled = len(selected_words) == 0
+            delete_btn.text = f"删除选中的 {len(selected_words)} 个单词" if selected_words else "请先勾选需要删除的词"
+            page.update()
+
+        def on_check_change(e):
+            if e.control.value:
+                selected_words.add(e.control.data)
+            else:
+                selected_words.discard(e.control.data)
+            update_delete_btn()
+
+        def do_batch_delete(e):
+            if not selected_words: return
+            global WORDS, data
+            for w in selected_words:
+                if w in WORDS:
+                    del WORDS[w]
+                if w in data:
+                    del data[w]
+            
+            safe_write_json(bank_path, WORDS)
+            safe_write_json(data_path, data)
+            
+            page.overlay.append(ft.SnackBar(ft.Text(f"已成功删除 {len(selected_words)} 个单词。"), open=True))
+            show_wordbank()
+
+        for w, m in WORDS.items():
+            list_col.controls.append(
+                ft.Container(
+                    content=ft.Row([
+                        ft.Checkbox(data=w, on_change=on_check_change),
+                        ft.Column([
+                            ft.Text(w, size=18, weight=ft.FontWeight.BOLD),
+                            ft.Text(m if m else "（无释义）", size=14, color=ft.Colors.GREY_700)
+                        ], spacing=2, expand=True)
+                    ], alignment=ft.MainAxisAlignment.START),
+                    bgcolor=ft.Colors.GREY_100,
+                    padding=10,
+                    border_radius=8,
+                    width=350
+                )
+            )
+
+        delete_btn = ft.Button("请先勾选需要删除的词", width=350, bgcolor=ft.Colors.RED_100, color=ft.Colors.RED_900, disabled=True, on_click=do_batch_delete)
+
+        content.extend([list_col, ft.Container(height=20), delete_btn])
+        
+        page.add(ft.Column(controls=content, horizontal_alignment=ft.CrossAxisAlignment.CENTER))
+        page.update()
+
+    # ========== 更多设置 ==========
     def show_more():
         page.controls.clear()
         top_bar = ft.Row([
@@ -509,11 +639,51 @@ async def main(page: ft.Page):
             except Exception as ex:
                 page.overlay.append(ft.SnackBar(ft.Text(f"导出失败：{ex}"), open=True)); page.update()
 
-        def import_words(e):
+        async def import_file_picker(e):
+            files = await ft.FilePicker().pick_files(
+                allow_multiple=False,
+                file_type=ft.FilePickerFileType.CUSTOM,
+                allowed_extensions=["csv", "txt"]
+            )
+            if not files:
+                return
+            
+            file_path = files[0].path
+            try:
+                new_bank = {}
+                with open(file_path, "r", encoding="utf-8-sig") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line: continue
+                        line = line.replace("，", ",")
+                        parts = line.split(",", 1)
+                        if len(parts) == 2:
+                            new_bank[parts[0].strip()] = parts[1].strip()
+                        elif len(parts) == 1 and parts[0]:
+                            new_bank[parts[0].strip()] = ""
+                            
+                if new_bank:
+                    global WORDS, data
+                    WORDS = new_bank
+                    safe_write_json(bank_path, WORDS)
+                    data = load_data()
+                    safe_write_json(data_path, data)
+                    
+                    page.overlay.append(ft.SnackBar(ft.Text(f"成功导入 {len(WORDS)} 个单词！"), open=True))
+                    page.update()
+                    show_home()
+                else:
+                    page.overlay.append(ft.SnackBar(ft.Text("文件内容为空或格式不支持。"), open=True))
+                    page.update()
+            except Exception as ex:
+                page.overlay.append(ft.SnackBar(ft.Text(f"读取失败：{ex}"), open=True))
+                page.update()
+
+        def import_words_text(e):
             page.controls.clear()
             top_bar2 = ft.Row([
                 ft.IconButton(icon=ft.Icons.ARROW_BACK, on_click=lambda e: show_more()),
-                ft.Text("导入词库", size=20, weight=ft.FontWeight.BOLD),
+                ft.Text("粘贴导入词库", size=20, weight=ft.FontWeight.BOLD),
             ], width=350)
             
             txt_input = ft.TextField(label="格式：单词,释义 (每行一个)", multiline=True, min_lines=10, max_lines=15, width=350)
@@ -522,10 +692,14 @@ async def main(page: ft.Page):
                 lines = txt_input.value.split("\n")
                 new_bank = {}
                 for line in lines:
-                    if not line.strip(): continue
-                    parts = line.split(",")
-                    if len(parts) >= 2:
+                    line = line.strip()
+                    if not line: continue
+                    line = line.replace("，", ",")
+                    parts = line.split(",", 1)
+                    if len(parts) == 2:
                         new_bank[parts[0].strip()] = parts[1].strip()
+                    elif len(parts) == 1 and parts[0]:
+                        new_bank[parts[0].strip()] = ""
                 
                 if new_bank:
                     global WORDS, data
@@ -534,9 +708,10 @@ async def main(page: ft.Page):
                     data = load_data()
                     safe_write_json(data_path, data)
                     page.overlay.append(ft.SnackBar(ft.Text(f"成功导入 {len(WORDS)} 个单词！"), open=True))
-                    show_more()
+                    page.update()
+                    show_home()
                 else:
-                    page.overlay.append(ft.SnackBar(ft.Text("格式有误，请用逗号分隔。"), open=True))
+                    page.overlay.append(ft.SnackBar(ft.Text("格式有误。"), open=True))
                     page.update()
 
             page.add(
@@ -564,11 +739,13 @@ async def main(page: ft.Page):
                 controls=[
                     top_bar, ft.Divider(),
                     ft.ListTile(leading=ft.Icon(ft.Icons.TIMER), title=ft.Text(demo_text), on_click=toggle_demo),
-                    ft.ListTile(leading=ft.Icon(ft.Icons.UPLOAD_FILE), title=ft.Text("导入词库(粘贴文本)"), on_click=import_words),
+                    ft.ListTile(leading=ft.Icon(ft.Icons.BOOK), title=ft.Text(f"查看并管理词库 (共 {len(WORDS)} 词)"), on_click=lambda e: show_wordbank()),
+                    ft.ListTile(leading=ft.Icon(ft.Icons.UPLOAD_FILE), title=ft.Text("从手机选择 CSV 导入"), on_click=lambda e: page.run_task(import_file_picker, e)),
+                    ft.ListTile(leading=ft.Icon(ft.Icons.EDIT_NOTE), title=ft.Text("粘贴文本导入"), on_click=import_words_text),
                     ft.ListTile(leading=ft.Icon(ft.Icons.DOWNLOAD), title=ft.Text("导出进度为 CSV"), on_click=export_data),
                     ft.ListTile(leading=ft.Icon(ft.Icons.BAR_CHART), title=ft.Text("查看详细进度"), on_click=lambda e: show_detail()),
                     ft.Divider(),
-                    ft.ListTile(leading=ft.Icon(ft.Icons.DELETE_FOREVER, color=ft.Colors.RED), title=ft.Text("重置所有数据", color=ft.Colors.RED), on_click=reset_all),
+                    ft.ListTile(leading=ft.Icon(ft.Icons.DELETE_FOREVER, color=ft.Colors.RED), title=ft.Text("重置所有学习进度", color=ft.Colors.RED), on_click=reset_all),
                 ]
             )
         )
